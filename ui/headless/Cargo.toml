@@ -1,0 +1,17 @@
+[package]
+name         = "blackjack-ui-headless"
+version      = "0.1.0"
+edition      = "2024"
+license      = "Apache-2.0 OR MIT"
+description  = "Headless tests for the blackjack ui/ capsule, driven through crush-gui's HeadlessApp."
+publish      = false
+
+[dependencies]
+# crush-gui's own backends; the pin is the crush-ast commit the tests were
+# written against. run-tests.sh can point at a local checkout instead
+# (CRUSH_AST_DIR), see ui/README.
+crush-gui = { git = "https://github.com/nixpt/crush-ast", rev = "db081dd66ce864b7ee7ff3bcbe85572c5aadf2cb" }
+# the key type HeadlessApp::press_key takes; same version crush-gui pins
+arniko    = { version = "=0.3.1", default-features = false, features = ["reactive", "components"] }
+
+[workspace]

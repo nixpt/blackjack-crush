@@ -1,5 +1,21 @@
 # Changelog
 
+## [Unreleased]
+
+### UI (`blackjack-ui`)
+
+- New `ui/` capsule: a Blackjack table on crush-gui's `ui.*` API. It draws
+  `view(round)` as HTML, with Deal, Hit, Stand and Double buttons (only the
+  actions `actions(round)` allows are enabled), a bet box, and `--seed`,
+  `--bankroll`, `--bet`, `--decks` and `--h17` options. Keys: Enter in the bet
+  box deals, ArrowUp hits, ArrowDown stands, ArrowRight doubles, Escape leaves.
+- Headless tests (`ui/headless`, run by `run-tests.sh` and `ui/run-tests.sh`)
+  play scripted clicks and keys through crush-gui's `HeadlessApp` and assert the
+  markup and the final bankroll. They need crush-ast main (0.13) and Rust.
+- Screenshots under `docs/`, rendered with noonoo (`ui/screenshots.sh`).
+- Known gap: crush-gui 0.13 does not deliver printable keys, so the `h`, `s`,
+  `d` shortcuts are wired in the program but inactive until it does.
+
 ## [0.1.0] — 2026-12-03
 
 The first release: a pure-Crush Blackjack engine and a terminal app on top of it.

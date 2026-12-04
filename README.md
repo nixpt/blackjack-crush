@@ -74,8 +74,8 @@ moves the bankroll in the state map by the net payout (`win +bet`, `lose -bet`,
 `{"ok": false, "error": "blackjack: ...", "round": <the round>}`. A round has
 `"ok": true`; check `ok` before anything else.
 
-**`view(round)`** is for front ends (a terminal, or the `arniko` UI in the
-sibling project). It returns a plain map with no references into the engine:
+**`view(round)`** is for front ends (a terminal, or the `ui/` capsule, see
+below). It returns a plain map with no references into the engine:
 
 ```
 {
@@ -164,11 +164,67 @@ and says so when the bankroll ran out before the requested count.
   [hit]  [stand]  [double]
 ```
 
+## The UI (`ui/`)
+
+A window version of the table, on crush-gui's `ui.*` API. It draws `view(round)`
+as HTML (arniko's colours and `arniko-btn` classes, cards laid out with inline
+styles), calls `ui.render()` after every move and loops on `ui.next_event()`.
+It needs a Crush built from crush-ast main (0.13) with the `crush-gui` crate;
+`ui.*` is granted with `--ui`.
+
+crush-gui does not resolve `import`, so compile the program with the library on
+the search path, then run the blob:
+
+```sh
+crushc ui/src/main.crush -L src -o blackjack-ui.cvm1
+crush-gui run blackjack-ui.cvm1 --ui -- --seed 7
+```
+
+Program arguments after `--`: `--seed N` (default 42), `--bankroll N` (500),
+`--bet N` (10), `--decks N` (6), `--h17`.
+
+The Deal, Hit, Stand and Double buttons are the moves; only the actions the
+library allows are enabled (`actions(round)`), and a move that is not allowed
+is refused with a notice. The bet box takes a whole amount; Enter in it deals.
+
+| key | does |
+| --- | --- |
+| `Enter` (in the bet box) | deal |
+| `ArrowUp` | hit |
+| `ArrowDown` | stand |
+| `ArrowRight` | double |
+| `Escape` | leave the table |
+
+Key names are the browser's (`event.key`). The program also maps `h`, `s`, `d`
+and a bare `Enter`, but crush-gui 0.13 reports only non-printing keys to the
+program, so those four do nothing yet and the arrows are the working shortcuts.
+
+| fresh table | mid-hand (dealer hole card hidden) |
+| --- | --- |
+| ![fresh table](docs/ui-fresh.png) | ![mid-hand](docs/ui-mid-hand.png) |
+
+| a win (dealer busts) | a bust |
+| --- | --- |
+| ![win](docs/ui-win.png) | ![bust](docs/ui-bust.png) |
+
+The screenshots are rendered by noonoo from the markup the program produces
+(`ui/screenshots.sh`); the alert icons are swapped for plain glyphs there
+because the font has no emoji.
+
 ## Tests
 
 ```sh
 ./run-tests.sh
 ```
+
+The last step builds `ui/headless`, a small Rust crate that starts the compiled
+UI program in crush-gui's `HeadlessApp` (no window) and plays scripted clicks and
+keys for fixed seeds: it checks the rendered cards, totals, which buttons are
+enabled, the hidden hole card, illegal moves and the final bankroll. It needs a
+Rust toolchain and `crushc` from crush-ast main 0.13; `ui/run-tests.sh` runs only
+that step, and `SKIP_UI=1 ./run-tests.sh` leaves it out. crush-gui is taken from
+crush-ast at the revision pinned in `ui/headless/Cargo.toml`
+(`db081dd`, 0.13.0); set `CRUSH_AST_DIR` to build against a local checkout.
 
 The script audits the engine's capabilities, runs the suite with
 `crush-test` v0.1.1, plays one round of the app under the default step quota,

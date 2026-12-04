@@ -1,0 +1,304 @@
+// blackjack-ui: a Blackjack table on crush-gui's ui.* API.
+//
+//   crushc ui/src/main.crush -L src -o blackjack-ui.cvm1
+//   crush-gui run blackjack-ui.cvm1 --ui -- --seed 7
+//
+// The library deals and settles; this file only draws view(round) as HTML with
+// ui.render() and turns events from ui.next_event() into moves.
+//
+// Keys (browser names): Enter in the bet box deals, ArrowUp hits, ArrowDown
+// stands, ArrowRight doubles, Escape leaves the table. The letters h / s / d
+// and a bare Enter are handled too, for hosts that report printable keys.
+import blackjack { rules, new_state, new_round, view, apply, settle }
+
+// --- arguments -------------------------------------------------------------
+
+fn parse_options(argv) {
+    let opts = {"seed": 42, "bankroll": 500, "bet": 10, "decks": 6, "h17": false, "error": ""}
+    let i = 0
+    while i < len(argv) {
+        let arg = argv[i]
+        if arg == "--h17" {
+            opts.h17 = true
+        } else if i + 1 >= len(argv) {
+            opts.error = "missing value for " + arg
+        } else {
+            let value = conv.to_int(argv[i + 1])
+            if conv.type_of(value) != "int" {
+                opts.error = arg + " takes a whole number"
+            } else if arg == "--seed" {
+                opts.seed = value
+            } else if arg == "--bankroll" {
+                opts.bankroll = value
+            } else if arg == "--bet" {
+                opts.bet = value
+            } else if arg == "--decks" {
+                opts.decks = value
+            } else {
+                opts.error = "unknown argument: " + arg
+            }
+            i = i + 1
+        }
+        i = i + 1
+    }
+    if opts.error == "" and (opts.bankroll < 1 or opts.bet < 1 or opts.decks < 1) {
+        opts.error = "--bankroll, --bet and --decks must be at least 1"
+    }
+    return opts
+}
+
+// --- markup ----------------------------------------------------------------
+// Inline styles on purpose: they do not depend on a <style> element surviving
+// the host's set_inner_html. Colours are arniko's tokens (dark theme).
+
+fn suit_glyph(suit) {
+    if suit == "S" {
+        return "♠"
+    }
+    if suit == "H" {
+        return "♥"
+    }
+    if suit == "D" {
+        return "♦"
+    }
+    return "♣"
+}
+
+fn card_html(id, card) {
+    let ink = "#18181b"
+    if card.suit == "H" or card.suit == "D" {
+        ink = "#dc2626"
+    }
+    let style = "display:inline-block;vertical-align:top;box-sizing:border-box;width:64px;height:92px;margin-right:10px;border-radius:8px;background:#f5f5f5;border:1px solid #a1a1aa;color:" + ink + ";text-align:center;"
+    let rank = "<div style=\"font-size:26px;font-weight:700;padding-top:14px\">" + ui.escape(card.rank) + "</div>"
+    let pip = "<div style=\"font-size:30px\">" + suit_glyph(card.suit) + "</div>"
+    return "<div id=\"" + id + "\" style=\"" + style + "\">" + rank + pip + "</div>"
+}
+
+fn hole_html() {
+    let style = "display:inline-block;vertical-align:top;box-sizing:border-box;width:64px;height:92px;margin-right:10px;border-radius:8px;background:#4338ca;border:2px solid #a5b4fc;color:#c7d2fe;text-align:center;"
+    return "<div id=\"hole-card\" style=\"" + style + "\"><div style=\"font-size:34px;font-weight:700;padding-top:26px\">?</div></div>"
+}
+
+fn hand_html(prefix, cards, with_hole) {
+    let out = ""
+    for i in 0..len(cards) {
+        out = out + card_html(prefix + "-card-" + conv.to_str(i), cards[i])
+    }
+    if with_hole {
+        out = out + hole_html()
+    }
+    return "<div id=\"" + prefix + "-cards\" style=\"min-height:96px\">" + out + "</div>"
+}
+
+fn total_label(total, soft) {
+    if soft {
+        return "soft " + conv.to_str(total)
+    }
+    return conv.to_str(total)
+}
+
+fn seat_html(prefix, title, total_text, badge_variant, cards_html) {
+    let head = "<div style=\"margin-bottom:8px\"><span style=\"font-size:13px;letter-spacing:1px;text-transform:uppercase;color:#a1a1aa;margin-right:10px\">" + title + "</span><span id=\"" + prefix + "-total\">" + ui.badge(total_text, badge_variant) + "</span></div>"
+    return "<div style=\"margin-bottom:22px\">" + head + cards_html + "</div>"
+}
+
+fn action_button(id, label, variant, legal, name) {
+    let on = false
+    for i in 0..len(legal) {
+        if legal[i] == name {
+            on = true
+        }
+    }
+    let class_name = "arniko-btn arniko-btn-" + variant
+    if on {
+        return "<button id=\"" + id + "\" class=\"" + class_name + "\" style=\"margin-right:8px\">" + label + "</button>"
+    }
+    return "<button id=\"" + id + "\" class=\"" + class_name + "\" style=\"margin-right:8px;opacity:0.4\" disabled>" + label + "</button>"
+}
+
+fn deal_button(can_deal) {
+    if can_deal {
+        return "<button id=\"deal\" class=\"arniko-btn arniko-btn-accent\" style=\"margin-left:8px\">Deal</button>"
+    }
+    return "<button id=\"deal\" class=\"arniko-btn arniko-btn-accent\" style=\"margin-left:8px;opacity:0.4\" disabled>Deal</button>"
+}
+
+fn banner(snapshot, notice) {
+    if notice != "" {
+        return ui.alert(notice, "warning")
+    }
+    if snapshot.outcome == "win" or snapshot.outcome == "blackjack" {
+        return ui.alert(snapshot.message, "success")
+    }
+    if snapshot.outcome == "lose" {
+        return ui.alert(snapshot.message, "error")
+    }
+    return ui.alert(snapshot.message, "info")
+}
+
+// The whole page for one snapshot. `shots` holds view(round), or nothing before
+// the first deal (an empty list); `bankroll` and `bet_text` come from the table.
+fn page(shots, bankroll, bet_text, notice) {
+    let legal = []
+    let can_deal = bankroll > 0
+    let body = ""
+    if len(shots) == 0 {
+        let hello = ui.alert("Place a bet and press Deal.", "info")
+        if notice != "" {
+            hello = ui.alert(notice, "warning")
+        }
+        body = "<div id=\"message\" style=\"margin-bottom:22px\">" + hello + "</div>"
+    } else {
+        let snapshot = shots[0]
+        legal = snapshot.actions
+        can_deal = bankroll > 0 and snapshot.phase == "settled"
+        let dealer_text = total_label(snapshot.dealer.visible_total, false) + " + ?"
+        if not snapshot.dealer.hidden {
+            dealer_text = total_label(snapshot.dealer.total, snapshot.dealer.soft)
+            if snapshot.dealer.total > 21 {
+                dealer_text = "bust " + conv.to_str(snapshot.dealer.total)
+            }
+        }
+        let player_text = total_label(snapshot.player.total, snapshot.player.soft)
+        let player_variant = "info"
+        if snapshot.player.bust {
+            player_text = "bust " + conv.to_str(snapshot.player.total)
+            player_variant = "error"
+        } else if snapshot.player.blackjack {
+            player_text = "blackjack"
+            player_variant = "success"
+        }
+        let dealer_hand = hand_html("dealer", snapshot.dealer.cards, snapshot.dealer.hidden)
+        let player_hand = hand_html("player", snapshot.player.cards, false)
+        let player_title = "Player, bet " + conv.to_str(snapshot.bet)
+        if snapshot.doubled {
+            player_title = player_title + " (doubled)"
+        }
+        body = seat_html("dealer", "Dealer", dealer_text, "default", dealer_hand) + seat_html("player", player_title, player_text, player_variant, player_hand)
+        body = body + "<div id=\"message\" style=\"margin-bottom:22px\">" + banner(snapshot, notice) + "</div>"
+    }
+    let moves = action_button("hit", "Hit", "default", legal, "hit") + action_button("stand", "Stand", "secondary", legal, "stand") + action_button("double", "Double", "outline", legal, "double")
+    let bet_row = "<div style=\"margin-top:14px;display:flex;align-items:center\"><div style=\"width:150px;margin-right:30px\">" + ui.input("bet", bet_text, "Bet") + "</div>" + deal_button(can_deal) + "</div>"
+    let keys = "<p style=\"margin-top:16px;font-size:12px;color:#71717a\">Keys: Enter in the bet box deals, ArrowUp hit, ArrowDown stand, ArrowRight double, Escape leaves.</p>"
+    let head = "<div style=\"margin-bottom:18px\"><span style=\"font-size:22px;font-weight:700;color:#f5f5f5;margin-right:14px\">Blackjack</span><span id=\"bankroll\">" + ui.badge("bankroll " + conv.to_str(bankroll), "purple") + "</span></div>"
+    return "<div id=\"table\" style=\"width:520px;padding:24px;background:#18181b;border:1px solid #27272a;border-radius:12px;color:#e4e4e7\">" + head + body + "<div id=\"moves\">" + moves + "</div>" + bet_row + keys + "</div>"
+}
+
+// --- the table -------------------------------------------------------------
+
+fn parse_bet(text, fallback) {
+    let trimmed = str.trim(text)
+    if trimmed == "" {
+        return fallback
+    }
+    let value = conv.to_int(trimmed)
+    if conv.type_of(value) != "int" {
+        return 0
+    }
+    return value
+}
+
+// A move from a click or a key, as the library's action name ("" if none).
+fn move_for(ev) {
+    if ev.kind == "click" {
+        if ev.id == "hit" or ev.id == "stand" or ev.id == "double" {
+            return ev.id
+        }
+    }
+    if ev.kind == "key" {
+        if ev.key == "h" or ev.key == "ArrowUp" {
+            return "hit"
+        }
+        if ev.key == "s" or ev.key == "ArrowDown" {
+            return "stand"
+        }
+        if ev.key == "d" or ev.key == "ArrowRight" {
+            return "double"
+        }
+    }
+    return ""
+}
+
+fn wants_deal(ev) {
+    if ev.kind == "click" and ev.id == "deal" {
+        return true
+    }
+    if ev.kind == "submit" and ev.id == "bet" {
+        return true
+    }
+    return ev.kind == "key" and ev.key == "Enter"
+}
+
+fn play_table() {
+    let opts = parse_options(sys.args())
+    ui.title("Blackjack")
+    if opts.error != "" {
+        ui.render(page([], 0, "", "blackjack-ui: " + opts.error))
+        return 2
+    }
+    let table = new_state(opts.seed, opts.bankroll, rules({"decks": opts.decks, "hit_soft_17": opts.h17}))
+    let rounds = []
+    let shots = []
+    let phase = "none"
+    let bet_text = conv.to_str(opts.bet)
+    let notice = ""
+    ui.render(page(shots, table.bankroll, bet_text, notice))
+    while true {
+        let ev = ui.next_event()
+        if ev.kind == "close" {
+            break
+        }
+        if ev.kind == "key" and ev.key == "Escape" {
+            ui.render(page(shots, table.bankroll, bet_text, "You left the table with " + conv.to_str(table.bankroll) + "."))
+            break
+        }
+        if ev.kind == "input" and ev.id == "bet" {
+            bet_text = ev.value
+        } else {
+            if ev.kind == "submit" and ev.id == "bet" {
+                bet_text = ev.value
+            }
+            let step = move_for(ev)
+            let dealing = wants_deal(ev)
+            notice = ""
+            if step != "" {
+                if phase != "player" {
+                    notice = "Deal a hand first."
+                } else {
+                    let moved = apply(rounds[0], step)
+                    if not moved.ok {
+                        notice = moved.error
+                    } else if moved.phase == "dealer" {
+                        rounds = [settle(moved)]
+                    }
+                }
+            } else if dealing {
+                let live = phase == "player"
+                let bet = parse_bet(bet_text, opts.bet)
+                if live {
+                    notice = "Finish the hand first."
+                } else if bet < 1 {
+                    notice = "Enter a whole bet of at least 1."
+                } else {
+                    let dealt = new_round(table, bet)
+                    if not dealt.ok {
+                        notice = dealt.error
+                    } else {
+                        rounds = [dealt]
+                    }
+                }
+            } else {
+                continue
+            }
+            if len(rounds) > 0 {
+                shots = [view(rounds[0])]
+                phase = shots[0].phase
+            }
+            ui.render(page(shots, table.bankroll, bet_text, notice))
+        }
+    }
+    return 0
+}
+
+play_table()
