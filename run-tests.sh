@@ -5,6 +5,7 @@
 #   3. one round of the app under the default step quota
 #   4. the committed parity table against tools/reference.py
 #   5. crush-pkg check for the library, the app and the test package
+#   6. the ui/ capsule through crush-gui's headless backend (ui/run-tests.sh)
 # Tools come from PATH; override with CRUSH_RUN and CRUSH_PKG.
 set -euo pipefail
 
@@ -65,6 +66,15 @@ echo "=== 5. crush-pkg check ==="
 (cd "$ROOT" && "$CRUSH_PKG" check)
 (cd "$ROOT/app" && "$CRUSH_PKG" check)
 (cd "$ROOT/tests" && "$CRUSH_PKG" check)
+(cd "$ROOT/ui" && "$CRUSH_PKG" check)
+
+echo ""
+echo "=== 6. the ui/ capsule, headless (needs cargo; SKIP_UI=1 skips) ==="
+if [ "${SKIP_UI:-0}" = "1" ]; then
+    echo "SKIP: SKIP_UI=1"
+else
+    "$ROOT/ui/run-tests.sh"
+fi
 
 echo ""
 echo "BLACKJACK-CRUSH CHECKS PASSED."

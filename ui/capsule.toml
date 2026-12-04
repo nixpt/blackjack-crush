@@ -1,0 +1,14 @@
+[capsule]
+name        = "blackjack-ui"
+version     = "0.1.0"
+description = "A Blackjack table drawn with crush-gui's ui.* API: view(round) rendered as HTML, buttons and keys for the moves."
+entry       = "src/main.crush"
+language    = "crush"
+category    = "game"
+
+[capabilities]
+required = ["ui.render", "ui.next_event", "ui.title", "ui.escape", "ui.alert", "ui.badge", "ui.input"]
+
+[[dependencies]]
+name = "blackjack"
+path = ".."

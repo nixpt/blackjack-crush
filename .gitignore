@@ -3,3 +3,4 @@ app/target/
 tests/target/
 *.cvm1
 *.casm
+ui/headless/target/
