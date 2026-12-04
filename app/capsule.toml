@@ -7,7 +7,7 @@ language    = "crush"
 category    = "game"
 
 [capabilities]
-required = ["io.print", "io.read"]
+required = ["io.print", "io.read_line"]
 
 [[dependencies]]
 name = "blackjack"

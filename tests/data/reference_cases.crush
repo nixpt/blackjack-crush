@@ -123,5 +123,5 @@ pub fn shuffle_cases() {
 }
 
 pub fn selfplay_case() {
-    return {"seed": 7, "bankroll": 10000, "rounds": 2000, "bet": 10, "summary": {"rounds": 2000, "wins": 818, "losses": 1007, "pushes": 175, "blackjacks": 76, "start": 10000, "bankroll": 8670, "net": -1330}}
+    return {"seed": 7, "bankroll": 10000, "rounds": 2000, "bet": 10, "summary": {"rounds": 2000, "wins": 818, "losses": 1007, "pushes": 175, "blackjacks": 76, "exhausted": false, "start": 10000, "bankroll": 8670, "net": -1330}}
 }

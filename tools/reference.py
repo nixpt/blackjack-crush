@@ -384,9 +384,10 @@ def basic_strategy(round_):
 def self_play(state, rounds, bet):
     start = state.bankroll
     wins = losses = pushes = blackjacks = played = 0
-    while played < rounds:
+    exhausted = False
+    while played < rounds and not exhausted:
         if state.bankroll <= 0:
-            played = rounds
+            exhausted = True
             break
         wager = min(bet, state.bankroll)
         round_ = new_round(state, wager)
@@ -412,6 +413,7 @@ def self_play(state, rounds, bet):
         "losses": losses,
         "pushes": pushes,
         "blackjacks": blackjacks,
+        "exhausted": exhausted,
         "start": start,
         "bankroll": state.bankroll,
         "net": state.bankroll - start,

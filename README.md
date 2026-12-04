@@ -98,7 +98,9 @@ ace). After the dealer plays, `hidden` is `false` and `total` is set.
 every intermediate stays below 2^63 and Crush's arithmetic is checked. Its low
 bits are weak, so indices use bits 16..30 (`state / 65536`) instead of the raw
 value. It is not cryptographic; it is there so that seed N always deals the
-same shoe, on every host, forever.
+same shoe, on every host, forever. Reproducible shoes for a game are the whole
+requirement — the generator is not suitable for real-money play or anything
+security-sensitive.
 
 The shoe is reshuffled when fewer than 20 cards remain; the reshuffle advances
 the same generator once, so a whole session is one stream:
@@ -137,13 +139,19 @@ crush-pkg run -- --decks 1 --h17      # single deck, dealer hits soft 17
 Or straight from the repository root:
 
 ```sh
-crush-run run -L src app/main.crush -- --auto 2000
+crush-run run -L src app/main.crush -- --auto 2000 --max-steps 50000000
 ```
 
+A long `--auto` run needs more than the default one-million-step quota, so
+pass `--max-steps` to `crush-run` (`crush-pkg run -- --max-steps 50000000 ...`
+works the same way).
+
 Interactive play reads lines: a bet (empty keeps the previous bet, `0` or `q`
-leaves), then `h`/`hit`, `s`/`stand`, `d`/`double`. Piping input works too, but
-finish with `0` on a line of its own — at end of input the table keeps dealing
-with the last bet and stands every hand.
+leaves), then `h`/`hit`, `s`/`stand`, `d`/`double`. Piping input works too: the
+app reads with `io.read_line()`, which answers `null` at end of input, so a
+closed stdin or a pipe that runs out leaves the table and prints the closing
+summary instead of playing on. `--auto` reports the rounds it actually played,
+and says so when the bankroll ran out before the requested count.
 
 ```
   +----------------------------------------

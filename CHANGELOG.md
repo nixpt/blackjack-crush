@@ -26,9 +26,13 @@ The first release: a pure-Crush Blackjack engine and a terminal app on top of it
 
 ### App (`blackjack-app`)
 
-- Interactive terminal table with bet, hit, stand and double over `io.read`.
+- Interactive terminal table with bet, hit, stand and double over
+  `io.read_line()`. End of input (a closed stdin, a pipe that runs out) leaves
+  the table and prints the closing summary instead of auto-playing the bankroll.
 - `--seed N` for a reproducible shoe, `--auto ROUNDS` for basic-strategy
   self-play with a summary, `--decks`, `--bankroll`, `--bet`, `--h17`.
+- `self_play()` reports the rounds it actually played, and `exhausted: true`
+  when the bankroll ran out before the requested count; `--auto` prints that.
 
 ### Tests
 

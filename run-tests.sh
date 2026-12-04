@@ -37,6 +37,22 @@ echo "=== 3. one round of the app at the default step quota ==="
 "$CRUSH_RUN" run -L "$ROOT/src" "$ROOT/app/main.crush" -- --auto 1 --seed 5
 
 echo ""
+echo "=== 3b. closed stdin leaves the table instead of dealing a bankroll ==="
+# io.read_line() answers null at end of input; the app must print its closing
+# summary and exit instead of auto-playing until the money runs out.
+EOF_OUT="$("$CRUSH_RUN" run -L "$ROOT/src" "$ROOT/app/main.crush" -- --seed 5 < /dev/null)"
+EOF_LINES="$(printf '%s\n' "$EOF_OUT" | wc -l)"
+echo "$EOF_OUT" | tail -2
+if [ "$EOF_LINES" -gt 12 ]; then
+    echo "FAIL: the app printed $EOF_LINES lines on closed stdin; it should leave at once" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$EOF_OUT" | grep -q "left the table"; then
+    echo "FAIL: the app did not print a closing summary on closed stdin" >&2
+    exit 1
+fi
+
+echo ""
 echo "=== 4. the committed parity table is current ==="
 if command -v python3 >/dev/null 2>&1; then
     python3 "$ROOT/tools/reference.py" --check

@@ -581,10 +581,12 @@ pub fn view(round) {
 
 // --- self-play -------------------------------------------------------------
 
-// Play `rounds` rounds with basic strategy at a fixed bet, starting from the
-// state's bankroll. The bet shrinks to the bankroll when it has to, and play
-// stops at zero. Returns the summary the demo app prints, and the same object
-// the Python reference checks against.
+// Play up to `rounds` rounds with basic strategy at a fixed bet, starting from
+// the state's bankroll. The bet shrinks to the bankroll when it has to, and
+// play stops at zero: `rounds` in the summary is what was actually played, and
+// `exhausted` says the bankroll ran out before the request was met. Returns the
+// summary the demo app prints, and the same object the Python reference checks
+// against.
 pub fn self_play(state, rounds, bet) {
     let start = state.bankroll
     let wins = 0
@@ -592,9 +594,10 @@ pub fn self_play(state, rounds, bet) {
     let pushes = 0
     let blackjacks = 0
     let played = 0
-    while played < rounds {
+    let exhausted = false
+    while played < rounds and not exhausted {
         if state.bankroll <= 0 {
-            played = rounds
+            exhausted = true
         } else {
             let wager = bet
             if wager > state.bankroll {
@@ -624,5 +627,5 @@ pub fn self_play(state, rounds, bet) {
             played = played + 1
         }
     }
-    return {"rounds": played, "wins": wins, "losses": losses, "pushes": pushes, "blackjacks": blackjacks, "start": start, "bankroll": state.bankroll, "net": state.bankroll - start}
+    return {"rounds": played, "wins": wins, "losses": losses, "pushes": pushes, "blackjacks": blackjacks, "exhausted": exhausted, "start": start, "bankroll": state.bankroll, "net": state.bankroll - start}
 }

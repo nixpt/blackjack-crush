@@ -451,6 +451,17 @@ fn register_play(s) {
         assert_eq(a.net, a.bankroll - a.start, "the net is the bankroll change")
     })
 
+    suite_test(s, "self-play stops and says so when the bankroll runs out", || {
+        let summary = self_play(new_state(1, 30, rules({})), 200, 10)
+        assert_eq(summary.exhausted, true, "the bankroll ran out")
+        assert_eq(summary.rounds, 3, "only the hands actually played")
+        assert_eq(summary.rounds, summary.wins + summary.losses + summary.pushes, "every counted round was played")
+        assert_eq(summary.bankroll, 0, "nothing left")
+        let funded = self_play(new_state(1, 100000, rules({})), 50, 10)
+        assert_eq(funded.exhausted, false, "a funded table plays the whole request")
+        assert_eq(funded.rounds, 50, "all fifty rounds")
+    })
+
     suite_test(s, "basic strategy follows the totals it is given", || {
         let rl = rules({})
         assert_eq(basic_strategy(opening([card("K", "S"), card("7", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)), "stand", "hard 17 stands")

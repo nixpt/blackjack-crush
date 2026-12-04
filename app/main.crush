@@ -162,7 +162,10 @@ fn number(text) {
     return {"ok": ok, "value": value}
 }
 
-// The bet for the next round: the default when the line is empty, 0 to leave.
+// The bet for the next round: the default when the line is empty, 0 to
+// leave. io.read_line() answers null at end of input (a closed stdin, a pipe
+// that ran out), which is a leave too — otherwise a run with no terminal
+// would auto-play the whole bankroll.
 fn ask_bet(default_bet, bankroll) {
     let fallback = default_bet
     if fallback > bankroll {
@@ -171,7 +174,12 @@ fn ask_bet(default_bet, bankroll) {
     io.print("")
     io.print("  bet " + conv.to_str(fallback) + " [enter], a number, or 0 to leave")
     io.print("  > ")
-    let line = str.to_lower(str.trim(io.read()))
+    let raw = io.read_line()
+    if conv.type_of(raw) != "string" {
+        io.print("  end of input")
+        return 0
+    }
+    let line = str.to_lower(str.trim(raw))
     if line == "" {
         return fallback
     }
@@ -197,9 +205,17 @@ fn ask_action(legal) {
     while not answered {
         io.print(action_prompt(legal))
         io.print("  > ")
-        let line = str.to_lower(str.trim(io.read()))
-        if line == "" {
-            // End of input (or a bare enter) stands.
+        let raw = io.read_line()
+        let line = ""
+        if conv.type_of(raw) == "string" {
+            line = str.to_lower(str.trim(raw))
+        }
+        if conv.type_of(raw) != "string" {
+            // End of input: finish the hand by standing; the next bet prompt
+            // sees the same end of input and leaves the table.
+            answered = true
+        } else if line == "" {
+            // A bare enter stands.
             answered = true
         } else if line == "h" or line == "hit" {
             if collections.includes(legal, "hit") == 1 {
@@ -303,6 +319,9 @@ fn auto_play(state, rounds, bet) {
         netsign = "+"
     }
     io.print("  bankroll " + conv.to_str(summary.start) + " -> " + conv.to_str(summary.bankroll) + "   net " + netsign + conv.to_str(summary.net))
+    if summary.exhausted {
+        io.print("  the bankroll ran out after " + conv.to_str(summary.rounds) + " rounds")
+    }
     return summary
 }
 
