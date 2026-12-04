@@ -1,0 +1,628 @@
+// blackjack — a pure-Crush Blackjack engine.
+//
+// No host capabilities: cards, shoe, rules, rounds and strategy are plain
+// maps and lists, so the same code runs on the VM, in a browser, or inside a
+// capsule that never asked for a grant.
+//
+// Cards are {"rank": "A".."K", "suit": "S"|"H"|"D"|"C"}. A round is a map
+// built by new_round(); apply(), dealer_play() and settle() move it through
+// the phases "player" -> "dealer" -> "settled". Anything the caller asks for
+// that the rules forbid comes back as {"ok": false, "error": "..."} — the
+// engine never throws.
+//
+// Money is integer dollars. A settle() reports both the outcome and the net
+// bankroll change ("payout"), and updates the bankroll held in the state map.
+
+// --- cards -----------------------------------------------------------------
+
+pub fn ranks() {
+    return ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
+}
+
+pub fn suits() {
+    return ["S", "H", "D", "C"]
+}
+
+// A card, without checking the rank or suit. Use ranks()/suits() for the
+// vocabulary the engine understands.
+pub fn card(rank, suit) {
+    return {"rank": rank, "suit": suit}
+}
+
+fn suit_glyph(suit) {
+    if suit == "S" {
+        return "♠"
+    }
+    if suit == "H" {
+        return "♥"
+    }
+    if suit == "D" {
+        return "♦"
+    }
+    return "♣"
+}
+
+// The hard value of a card: an ace is 1 here, hand_value() upgrades it to 11
+// when the hand has room for it.
+pub fn card_value(c) {
+    let r = c.rank
+    if r == "A" {
+        return 1
+    }
+    if r == "10" or r == "J" or r == "Q" or r == "K" {
+        return 10
+    }
+    return conv.to_int(r)
+}
+
+pub fn is_ace(c) {
+    return c.rank == "A"
+}
+
+// "AS", "10H", "KD" — ASCII, safe to slice and to print in any terminal.
+pub fn card_text(c) {
+    return c.rank + c.suit
+}
+
+// "A♠", "10♦" — for terminals that render the suit glyphs.
+pub fn card_unicode(c) {
+    return c.rank + suit_glyph(c.suit)
+}
+
+pub fn hand_text(cards) {
+    let out = ""
+    for i in 0..len(cards) {
+        let c = cards[i]
+        if i > 0 {
+            out = out + " "
+        }
+        out = out + card_text(c)
+    }
+    return out
+}
+
+// total: the best value of the hand (aces count 11 while that keeps it at or
+// below 21, otherwise 1). soft: an ace is being counted as 11.
+pub fn hand_value(cards) {
+    let hard = 0
+    let aces = 0
+    for i in 0..len(cards) {
+        let c = cards[i]
+        hard = hard + card_value(c)
+        if is_ace(c) {
+            aces = aces + 1
+        }
+    }
+    let total = hard
+    let soft = false
+    if aces > 0 {
+        if hard + 10 <= 21 {
+            total = hard + 10
+            soft = true
+        }
+    }
+    return {"total": total, "soft": soft}
+}
+
+// A natural: two cards adding to 21. A 21 made of three or more cards is not
+// a blackjack and pays even money.
+pub fn is_blackjack(cards) {
+    if len(cards) != 2 {
+        return false
+    }
+    return hand_value(cards).total == 21
+}
+
+pub fn is_bust(cards) {
+    return hand_value(cards).total > 21
+}
+
+// --- PRNG and shoe ---------------------------------------------------------
+
+// The engine's random number generator: the classic 31-bit linear
+// congruential generator (state * 1103515245 + 12345 mod 2^31), the one behind
+// POSIX rand(). Every intermediate stays below 2^63, so it never trips Crush's
+// checked integer arithmetic.
+//
+// Its low bits are weak, so indices use bits 16..30 (state / 65536) rather
+// than state itself. It is not cryptographic and it is not trying to be: a
+// card game needs a reproducible stream, and seed N always deals the same
+// shoe. The Python reference in tools/ implements it identically.
+pub fn rng_next(state) {
+    let s = state % 2147483648
+    return (s * 1103515245 + 12345) % 2147483648
+}
+
+// A uniform-enough index in 0..bound-1 drawn from one fresh state value.
+fn rng_index(state, bound) {
+    return (state / 65536) % bound
+}
+
+// One deck in canonical order: rank-major, so the first card is AS and the
+// last is KC.
+pub fn new_deck() {
+    let deck = []
+    let rs = ranks()
+    let ss = suits()
+    for i in 0..len(rs) {
+        for j in 0..len(ss) {
+            deck.push(card(rs[i], ss[j]))
+        }
+    }
+    return deck
+}
+
+// `decks` decks in one shoe, in canonical order.
+pub fn new_shoe(decks) {
+    let shoe = []
+    for d in 0..decks {
+        let deck = new_deck()
+        for i in 0..len(deck) {
+            shoe.push(deck[i])
+        }
+    }
+    return shoe
+}
+
+// Fisher-Yates, seeded. Returns a new list and leaves `cards` alone.
+//
+// The generator is advanced exactly once per position, from `seed` onward, so
+// shuffle(cards, 42) is a fixed permutation: the same in Crush and in the
+// Python reference.
+pub fn shuffle(cards, seed) {
+    let out = cards[0:len(cards)]
+    let state = seed
+    let i = len(out) - 1
+    while i > 0 {
+        state = rng_next(state)
+        let j = rng_index(state, i + 1)
+        let held = out[i]
+        out[i] = out[j]
+        out[j] = held
+        i = i - 1
+    }
+    return out
+}
+
+// --- rules -----------------------------------------------------------------
+
+// Six decks, dealer stands on soft 17, blackjack pays 3:2, double on any
+// first two cards. Pass a map of overrides to rules() to change any of them:
+//
+//   rules({"decks": 1})              a single deck
+//   rules({"hit_soft_17": true})     H17
+//   rules({"double_allowed": false})
+pub fn default_rules() {
+    return {"decks": 6, "hit_soft_17": false, "double_allowed": true, "blackjack_num": 3, "blackjack_den": 2}
+}
+
+pub fn rules(overrides) {
+    let rl = default_rules()
+    let keys = collections.keys(overrides)
+    for i in 0..len(keys) {
+        let key = keys[i]
+        rl[key] = overrides[key]
+    }
+    return rl
+}
+
+// --- state -----------------------------------------------------------------
+
+// A table: the bankroll, the rules, and the shoe it deals from. The shoe is
+// shuffled on the first deal (and again when the cut card is reached), using
+// the state's own generator so a whole session is one deterministic stream.
+//
+//   let state = new_state(42, 1000, rules({}))
+pub fn new_state(seed, bankroll, table_rules) {
+    return {"seed": seed, "bankroll": bankroll, "rules": table_rules, "shoe": [], "pos": 0}
+}
+
+// Reshuffle in place: advance the generator once, then shuffle a fresh shoe.
+fn reshuffle(state) {
+    let next_seed = rng_next(state.seed)
+    state.seed = next_seed
+    state.shoe = shuffle(new_shoe(state.rules.decks), next_seed)
+    state.pos = 0
+    return state
+}
+
+// The cut card: a round that starts with fewer than this many cards left gets
+// a fresh shoe instead. Well below the 6-deck shoe (312 cards) and well above
+// the longest sane round, so a shoe runs out mid-round only in contrived play.
+fn cut_card() {
+    return 20
+}
+
+// Draw one card, reshuffling first when the shoe is spent. Mutates the state.
+fn draw(state) {
+    if len(state.shoe) - state.pos < cut_card() {
+        reshuffle(state)
+    }
+    let c = state.shoe[state.pos]
+    state.pos = state.pos + 1
+    return c
+}
+
+// --- rounds ----------------------------------------------------------------
+
+fn error_map(message, round) {
+    return {"ok": false, "error": "blackjack: " + message, "round": round}
+}
+
+fn table_message(round) {
+    let hand = hand_value(round.player)
+    let up = round.dealer[0]
+    return "Player " + conv.to_str(hand.total) + " vs dealer " + card_text(up) + "."
+}
+
+// Deal a round from `state`, wagering `bet`. Returns a round map, or an error
+// map when the bet is not a whole dollar amount the bankroll covers.
+pub fn new_round(state, bet) {
+    if bet <= 0 {
+        return error_map("the bet must be positive", null)
+    }
+    if bet > state.bankroll {
+        return error_map("the bet is larger than the bankroll", null)
+    }
+    let p1 = draw(state)
+    let d1 = draw(state)
+    let p2 = draw(state)
+    let d2 = draw(state)
+    let round = {"ok": true, "error": "", "state": state, "rules": state.rules, "bet": bet, "player": [p1, p2], "dealer": [d1, d2], "phase": "player", "dealer_revealed": false, "dealer_done": false, "doubled": false, "outcome": "", "payout": 0, "message": ""}
+    round.message = table_message(round)
+    if is_blackjack(round.player) or is_blackjack(round.dealer) {
+        // The peek: a natural ends the hand at once, and both hole cards are
+        // shown because neither side can draw.
+        round.phase = "dealer"
+        round.dealer_revealed = true
+        round.dealer_done = true
+        return settle(round)
+    }
+    return round
+}
+
+// An empty action list with the element type Crush needs to keep actions()
+// returning one array type (`return []` would be array<any> and would not
+// unify with the strings below).
+fn no_actions() {
+    let probe = [""]
+    return probe[0:0]
+}
+
+// What the player may do right now: nothing unless it is the player's turn.
+// Hitting and standing are always available while the hand is live, however
+// many cards it holds; doubling needs the rule to allow it, a two-card hand,
+// and twice the bet in the bankroll.
+pub fn actions(round) {
+    if not round.ok {
+        return no_actions()
+    }
+    if round.phase != "player" {
+        return no_actions()
+    }
+    let legal = ["hit", "stand"]
+    if len(round.player) == 2 and round.rules.double_allowed {
+        if round.bet * 2 <= round.state.bankroll {
+            legal.push("double")
+        }
+    }
+    return legal
+}
+
+fn allowed(round, action) {
+    let legal = actions(round)
+    for i in 0..len(legal) {
+        if legal[i] == action {
+            return true
+        }
+    }
+    return false
+}
+
+// Take one action. Returns the same round advanced, or an error map (with the
+// untouched round under "round") when the action is not allowed.
+pub fn apply(round, action) {
+    if not round.ok {
+        return round
+    }
+    if not allowed(round, action) {
+        if round.phase != "player" {
+            return error_map("the round is not open for the player", round)
+        }
+        return error_map("'" + action + "' is not available here", round)
+    }
+    if action == "stand" {
+        round.phase = "dealer"
+        round.message = "Player stands on " + conv.to_str(hand_value(round.player).total) + "."
+        return round
+    }
+    if action == "double" {
+        round.bet = round.bet * 2
+        round.doubled = true
+        let extra = draw(round.state)
+        let pocket = round.player
+        pocket.push(extra)
+        round.phase = "dealer"
+        round.message = "Doubled on " + card_text(extra) + " for " + conv.to_str(hand_value(round.player).total) + "."
+        return round
+    }
+    // hit
+    let extra = draw(round.state)
+    let pocket = round.player
+    pocket.push(extra)
+    let hand = hand_value(round.player)
+    if hand.total > 21 {
+        round.phase = "dealer"
+        round.message = "Bust on " + card_text(extra) + " with " + conv.to_str(hand.total) + "."
+        return round
+    }
+    if hand.total == 21 {
+        round.phase = "dealer"
+        round.message = "21 on " + card_text(extra) + " — standing pat."
+        return round
+    }
+    round.message = "Hit " + card_text(extra) + " for " + conv.to_str(hand.total) + "."
+    return round
+}
+
+// Reveal the hole card and let the dealer draw to 17 (or soft 17 under H17).
+// Safe to call twice. Returns an error map while the player is still deciding.
+pub fn dealer_play(round) {
+    if not round.ok {
+        return round
+    }
+    if round.phase == "player" {
+        return error_map("the dealer waits for the player", round)
+    }
+    if round.dealer_done {
+        return round
+    }
+    round.dealer_revealed = true
+    round.dealer_done = true
+    // A busted or blackjack player never sees another dealer card.
+    if is_bust(round.player) or is_blackjack(round.player) {
+        round.message = "Dealer shows " + hand_text(round.dealer) + "."
+        return round
+    }
+    while true {
+        let hand = hand_value(round.dealer)
+        let stands = hand.total >= 17
+        if hand.total == 17 and hand.soft and round.rules.hit_soft_17 {
+            stands = false
+        }
+        if stands {
+            round.message = "Dealer stands on " + conv.to_str(hand.total) + "."
+            return round
+        }
+        let extra = draw(round.state)
+        round.dealer.push(extra)
+        if hand_value(round.dealer).total > 21 {
+            round.message = "Dealer busts on " + card_text(extra) + " with " + conv.to_str(hand_value(round.dealer).total) + "."
+            return round
+        }
+    }
+    return round
+}
+
+// Pay out. Settles the dealer's hand if it has not played yet, sets "outcome"
+// to win | lose | push | blackjack, moves the bankroll by the net "payout"
+// (win +bet, lose -bet, push 0, blackjack +bet*3/2), and is idempotent.
+pub fn settle(round) {
+    if not round.ok {
+        return round
+    }
+    if round.phase == "settled" {
+        return round
+    }
+    if round.phase == "player" {
+        return error_map("settle needs the player's decision first", round)
+    }
+    let done = dealer_play(round)
+    let player_hand = hand_value(done.player)
+    let dealer_hand = hand_value(done.dealer)
+    let player_natural = is_blackjack(done.player)
+    let dealer_natural = is_blackjack(done.dealer)
+    let outcome = ""
+    let payout = 0
+    if player_natural and dealer_natural {
+        outcome = "push"
+    } else if player_natural {
+        outcome = "blackjack"
+        payout = done.bet * done.rules.blackjack_num / done.rules.blackjack_den
+    } else if dealer_natural {
+        outcome = "lose"
+        payout = 0 - done.bet
+    } else if player_hand.total > 21 {
+        outcome = "lose"
+        payout = 0 - done.bet
+    } else if dealer_hand.total > 21 {
+        outcome = "win"
+        payout = done.bet
+    } else if player_hand.total > dealer_hand.total {
+        outcome = "win"
+        payout = done.bet
+    } else if player_hand.total < dealer_hand.total {
+        outcome = "lose"
+        payout = 0 - done.bet
+    } else {
+        outcome = "push"
+    }
+    done.outcome = outcome
+    done.payout = payout
+    done.phase = "settled"
+    done.state.bankroll = done.state.bankroll + payout
+    if outcome == "blackjack" {
+        done.message = "Blackjack! Pays " + conv.to_str(payout) + "."
+    } else if outcome == "win" {
+        done.message = "Player wins " + conv.to_str(player_hand.total) + " to " + conv.to_str(dealer_hand.total) + "."
+    } else if outcome == "lose" {
+        done.message = "Dealer wins " + conv.to_str(dealer_hand.total) + " to " + conv.to_str(player_hand.total) + "."
+    } else {
+        done.message = "Push at " + conv.to_str(player_hand.total) + "."
+    }
+    return done
+}
+
+// --- basic strategy --------------------------------------------------------
+
+// The dealer's up card as a number: 2..10, and 1 for an ace (matching
+// card_value, so "dealer 1" means an ace showing in the tables below).
+fn dealer_up_value(round) {
+    return card_value(round.dealer[0])
+}
+
+// Six-deck S17 basic strategy without splits, with doubling used whenever the
+// table allows it and the hand has two cards. Returns "hit", "stand",
+// "double", or "" when it is not the player's turn.
+pub fn basic_strategy(round) {
+    let legal = actions(round)
+    if len(legal) == 0 {
+        return ""
+    }
+    let hand = hand_value(round.player)
+    let total = hand.total
+    let soft = hand.soft
+    let up = dealer_up_value(round)
+    let low = up >= 2 and up <= 6
+    let mid = up >= 3 and up <= 6
+    let action = "hit"
+    if soft {
+        if total >= 19 {
+            action = "stand"
+        } else if total == 18 {
+            if low {
+                action = "double"
+            } else if up == 7 or up == 8 {
+                action = "stand"
+            } else {
+                action = "hit"
+            }
+        } else if total == 17 {
+            if mid {
+                action = "double"
+            }
+        } else if total >= 15 {
+            if up >= 4 and up <= 6 {
+                action = "double"
+            }
+        } else if total >= 13 {
+            if up == 5 or up == 6 {
+                action = "double"
+            }
+        }
+    } else if total >= 17 {
+        action = "stand"
+    } else if total >= 13 {
+        if low {
+            action = "stand"
+        }
+    } else if total == 12 {
+        if up >= 4 and up <= 6 {
+            action = "stand"
+        }
+    } else if total == 11 {
+        action = "double"
+    } else if total == 10 {
+        if up <= 9 {
+            action = "double"
+        }
+    } else if total == 9 {
+        if mid {
+            action = "double"
+        }
+    }
+    if not allowed(round, action) {
+        if allowed(round, "hit") {
+            return "hit"
+        }
+        return "stand"
+    }
+    return action
+}
+
+// --- view ------------------------------------------------------------------
+
+fn view_cards(cards) {
+    let out = []
+    for i in 0..len(cards) {
+        let c = cards[i]
+        out.push({"rank": c.rank, "suit": c.suit, "text": card_text(c), "unicode": card_unicode(c)})
+    }
+    return out
+}
+
+// A renderer-agnostic snapshot of the table: what a terminal or a web page
+// needs, and nothing that points back into the engine. The hole card stays out
+// of "dealer.cards" (and "dealer.total" is absent from the map) until the
+// dealer plays, so a UI cannot leak it by accident.
+pub fn view(round) {
+    if not round.ok {
+        return {"ok": false, "error": round.error, "message": round.error}
+    }
+    let hidden = not round.dealer_revealed
+    let shown = round.dealer[0:len(round.dealer)]
+    if hidden {
+        shown = [round.dealer[0]]
+    }
+    let player_hand = hand_value(round.player)
+    let dealer_visible = hand_value(shown)
+    let dealer_total = null
+    let dealer_soft = false
+    let dealer_natural = false
+    if not hidden {
+        let full = hand_value(round.dealer)
+        dealer_total = full.total
+        dealer_soft = full.soft
+        dealer_natural = is_blackjack(round.dealer)
+    }
+    let snapshot = {"ok": true, "phase": round.phase, "bet": round.bet, "doubled": round.doubled, "bankroll": round.state.bankroll, "player": {"cards": view_cards(round.player), "total": player_hand.total, "soft": player_hand.soft, "blackjack": is_blackjack(round.player), "bust": player_hand.total > 21}, "dealer": {"cards": view_cards(shown), "hidden": hidden, "visible_total": dealer_visible.total, "total": dealer_total, "soft": dealer_soft, "blackjack": dealer_natural}, "actions": actions(round), "outcome": round.outcome, "payout": round.payout, "message": round.message, "rules": {"decks": round.rules.decks, "hit_soft_17": round.rules.hit_soft_17, "blackjack_pays": conv.to_str(round.rules.blackjack_num) + ":" + conv.to_str(round.rules.blackjack_den)}}
+    return snapshot
+}
+
+// --- self-play -------------------------------------------------------------
+
+// Play `rounds` rounds with basic strategy at a fixed bet, starting from the
+// state's bankroll. The bet shrinks to the bankroll when it has to, and play
+// stops at zero. Returns the summary the demo app prints, and the same object
+// the Python reference checks against.
+pub fn self_play(state, rounds, bet) {
+    let start = state.bankroll
+    let wins = 0
+    let losses = 0
+    let pushes = 0
+    let blackjacks = 0
+    let played = 0
+    while played < rounds {
+        if state.bankroll <= 0 {
+            played = rounds
+        } else {
+            let wager = bet
+            if wager > state.bankroll {
+                wager = state.bankroll
+            }
+            let round = new_round(state, wager)
+            let open = true
+            while open {
+                let choice = basic_strategy(round)
+                if choice == "" {
+                    open = false
+                } else {
+                    apply(round, choice)
+                }
+            }
+            let done = settle(round)
+            if done.outcome == "blackjack" {
+                blackjacks = blackjacks + 1
+                wins = wins + 1
+            } else if done.outcome == "win" {
+                wins = wins + 1
+            } else if done.outcome == "lose" {
+                losses = losses + 1
+            } else {
+                pushes = pushes + 1
+            }
+            played = played + 1
+        }
+    }
+    return {"rounds": played, "wins": wins, "losses": losses, "pushes": pushes, "blackjacks": blackjacks, "start": start, "bankroll": state.bankroll, "net": state.bankroll - start}
+}

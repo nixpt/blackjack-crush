@@ -1,0 +1,14 @@
+[capsule]
+name        = "blackjack-app"
+version     = "0.1.0"
+description = "A terminal Blackjack table: interactive play with a seeded shoe, or --auto for a basic-strategy session with a summary."
+entry       = "main.crush"
+language    = "crush"
+category    = "game"
+
+[capabilities]
+required = ["io.print", "io.read"]
+
+[[dependencies]]
+name = "blackjack"
+path = ".."

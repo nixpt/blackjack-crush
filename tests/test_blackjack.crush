@@ -1,0 +1,478 @@
+import blackjack { ranks, suits, card, new_deck, new_shoe, shuffle, card_value, is_ace, card_text, card_unicode, hand_text, hand_value, is_blackjack, is_bust, default_rules, rules, new_state, new_round, actions, apply, dealer_play, settle, basic_strategy, view, self_play, rng_next }
+import data.reference_cases as ref
+import crush_test { suite_new, suite_test, suite_run, assert_eq, assert_true, assert_false, assert_contains }
+
+// --- helpers ---------------------------------------------------------------
+
+fn cards_text(cards) {
+    let out = []
+    for i in 0..len(cards) {
+        out.push(card_text(cards[i]))
+    }
+    return out
+}
+
+// A round map with the hands a test wants, in the shape new_round() builds.
+// The deal is discarded; only the two hands, the bet and the phase are kept.
+fn staged(player_cards, dealer_cards, bet, bankroll, table_rules) {
+    let state = new_state(1, bankroll, table_rules)
+    let round = new_round(state, 1)
+    state.bankroll = bankroll
+    round.bet = bet
+    round.player = player_cards
+    round.dealer = dealer_cards
+    round.phase = "dealer"
+    round.dealer_revealed = false
+    round.dealer_done = false
+    round.doubled = false
+    round.outcome = ""
+    round.payout = 0
+    return round
+}
+
+// The same round, but waiting on the player — for the move and strategy tests.
+fn opening(player_cards, dealer_cards, bet, bankroll, table_rules) {
+    let round = staged(player_cards, dealer_cards, bet, bankroll, table_rules)
+    round.phase = "player"
+    return round
+}
+
+fn club_ten() {
+    return card("10", "C")
+}
+
+fn register_cards(s) {
+    suite_test(s, "a card is worth its pip value", || {
+        let rs = ranks()
+        assert_eq(card_value(card("A", "S")), 1, "an ace is hard 1")
+        for i in 0..len(rs) {
+            let r = rs[i]
+            let expect = 10
+            if r == "A" {
+                expect = 1
+            }
+            if r == "2" or r == "3" or r == "4" or r == "5" or r == "6" or r == "7" or r == "8" or r == "9" {
+                expect = conv.to_int(r)
+            }
+            assert_eq(card_value(card(r, "D")), expect, "value of " + r)
+        }
+        assert_eq(is_ace(card("A", "C")), true, "ace")
+        assert_eq(is_ace(card("K", "C")), false, "king")
+    })
+
+    suite_test(s, "card text comes in ASCII and in suit glyphs", || {
+        assert_eq(card_text(card("A", "S")), "AS", "ace of spades")
+        assert_eq(card_text(card("10", "H")), "10H", "ten of hearts")
+        assert_eq(card_text(card("K", "D")), "KD", "king of diamonds")
+        assert_eq(card_unicode(card("A", "S")), "A♠", "spades glyph")
+        assert_eq(card_unicode(card("10", "H")), "10♥", "hearts glyph")
+        assert_eq(card_unicode(card("Q", "D")), "Q♦", "diamonds glyph")
+        assert_eq(card_unicode(card("J", "C")), "J♣", "clubs glyph")
+        assert_eq(hand_text([card("A", "S"), card("10", "H")]), "AS 10H", "a hand is space separated")
+    })
+
+    suite_test(s, "hand values cover every rank pair", || {
+        let rows = ref.hand_cases()
+        assert_true(len(rows) >= 90, "a full table of rank pairs")
+        let bad = []
+        for i in 0..len(rows) {
+            let row = rows[i]
+            let hand = hand_value(row.cards)
+            if hand.total != row.total or hand.soft != row.soft {
+                bad.push(cards_text(row.cards) + ": expected " + conv.to_str(row.total) + "/" + conv.to_str(row.soft) + ", got " + conv.to_str(hand.total) + "/" + conv.to_str(hand.soft))
+            }
+        }
+        assert_eq(bad, [], "hands where Crush and the Python reference disagree")
+    })
+
+    suite_test(s, "aces are 11 only while the hand has room", || {
+        assert_eq(hand_value([card("A", "S")]), {"total": 11, "soft": true}, "a lone ace is soft 11")
+        assert_eq(hand_value([card("A", "S"), card("K", "H")]), {"total": 21, "soft": true}, "ace and king")
+        assert_eq(hand_value([card("A", "S"), card("9", "H")]), {"total": 20, "soft": true}, "ace and nine")
+        assert_eq(hand_value([card("A", "S"), card("K", "H"), card("Q", "D")]), {"total": 21, "soft": false}, "the ace drops to 1")
+        assert_eq(hand_value([card("A", "S"), card("5", "H"), card("K", "D")]), {"total": 16, "soft": false}, "16 hard")
+        assert_eq(hand_value([card("A", "S"), card("6", "H")]), {"total": 17, "soft": true}, "soft 17")
+        assert_eq(hand_value([card("A", "S"), card("6", "H"), card("K", "D")]), {"total": 17, "soft": false}, "hard 17")
+    })
+
+    suite_test(s, "several aces count once", || {
+        assert_eq(hand_value([card("A", "S"), card("A", "H")]), {"total": 12, "soft": true}, "a pair of aces is soft 12")
+        assert_eq(hand_value([card("A", "S"), card("A", "H"), card("A", "D")]), {"total": 13, "soft": true}, "three aces")
+        assert_eq(hand_value([card("A", "S"), card("A", "H"), card("A", "D"), card("A", "C")]), {"total": 14, "soft": true}, "four aces")
+        assert_eq(hand_value([card("A", "S"), card("A", "H"), card("9", "D")]), {"total": 21, "soft": true}, "two aces and a nine")
+        assert_eq(hand_value([card("A", "S"), card("A", "H"), card("K", "D")]), {"total": 12, "soft": false}, "both aces drop once 21 would be exceeded")
+        assert_eq(hand_value([card("A", "S"), card("9", "H"), card("5", "D"), card("A", "C")]), {"total": 16, "soft": false}, "one of two aces upgrades")
+    })
+
+    suite_test(s, "blackjack is a two-card 21", || {
+        assert_eq(is_blackjack([card("A", "S"), card("K", "H")]), true, "ace and king")
+        assert_eq(is_blackjack([card("A", "S"), club_ten()]), true, "ace and ten")
+        assert_eq(is_blackjack([card("A", "S"), card("6", "H"), card("4", "D")]), false, "three-card 21 is not blackjack")
+        assert_eq(is_blackjack([card("K", "S"), card("Q", "H"), card("A", "D")]), false, "21 made later")
+        assert_eq(is_blackjack([card("K", "S"), card("Q", "H")]), false, "20")
+    })
+
+    suite_test(s, "bust is over 21", || {
+        assert_eq(is_bust([card("K", "S"), card("Q", "H"), card("2", "D")]), true, "22")
+        assert_eq(is_bust([card("K", "S"), card("A", "H")]), false, "21")
+        assert_eq(is_bust([card("2", "S"), card("A", "H"), card("9", "D")]), false, "a soft 12")
+    })
+}
+
+fn register_shoe(s) {
+    suite_test(s, "a shoe is whole decks in canonical order", || {
+        let deck = new_deck()
+        assert_eq(len(deck), 52, "52 cards")
+        assert_eq(card_text(deck[0]), "AS", "first card")
+        assert_eq(card_text(deck[51]), "KC", "last card")
+        assert_eq(len(new_shoe(6)), 6 * 52, "six decks")
+        assert_eq(len(new_shoe(1)), 52, "one deck")
+    })
+
+    suite_test(s, "shuffle is a permutation", || {
+        let one = shuffle(new_shoe(1), 42)
+        assert_eq(len(one), 52, "still 52 cards")
+        assert_eq(len(collections.unique(cards_text(one))), 52, "no card twice in one deck")
+        let six = shuffle(new_shoe(6), 42)
+        assert_eq(len(six), 312, "still six decks")
+        let counts = {}
+        for i in 0..len(six) {
+            let t = card_text(six[i])
+            if collections.includes(collections.keys(counts), t) == 1 {
+                counts[t] = counts[t] + 1
+            } else {
+                counts[t] = 1
+            }
+        }
+        let distinct = collections.keys(counts)
+        assert_eq(len(distinct), 52, "six of each card, not six different cards")
+        let bad = []
+        for i in 0..len(distinct) {
+            if counts[distinct[i]] != 6 {
+                bad.push(distinct[i])
+            }
+        }
+        assert_eq(bad, [], "cards that are not six of a kind")
+    })
+
+    suite_test(s, "shuffle is deterministic per seed and leaves the input alone", || {
+        let shoe = new_shoe(1)
+        let before = cards_text(shoe)
+        let a = shuffle(shoe, 7)
+        let b = shuffle(shoe, 7)
+        let c = shuffle(shoe, 8)
+        assert_eq(cards_text(a), cards_text(b), "same seed, same order")
+        assert_eq(cards_text(shoe), before, "the input shoe is untouched")
+        assert_true(cards_text(a) != cards_text(c), "different seeds deal different shoes")
+        let two_deck = shuffle(new_shoe(2), 7)
+        assert_eq(len(two_deck), 104, "two decks")
+    })
+
+    suite_test(s, "shuffle matches the Python reference", || {
+        let rows = ref.shuffle_cases()
+        assert_true(len(rows) >= 5, "a handful of seeds")
+        let bad = []
+        for i in 0..len(rows) {
+            let row = rows[i]
+            let got = cards_text(shuffle(new_shoe(row.decks), row.seed))
+            if conv.to_str(got) != conv.to_str(row.order) {
+                bad.push(conv.to_str(row.seed))
+            }
+        }
+        assert_eq(bad, [], "seeds where the two implementations disagree")
+    })
+
+    suite_test(s, "the generator keeps its state in range", || {
+        let state = 42
+        let i = 0
+        while i < 1000 {
+            state = rng_next(state)
+            if state < 0 {
+                assert_true(false, "the generator went negative")
+            }
+            i = i + 1
+        }
+        assert_eq(rng_next(0), 12345, "the first value of the zero seed")
+        assert_eq(rng_next(1), rng_next(1), "pure function of the seed")
+    })
+}
+
+fn register_rules(s) {
+    suite_test(s, "rules default to six decks and S17", || {
+        let d = default_rules()
+        assert_eq(d.decks, 6, "six decks")
+        assert_eq(d.hit_soft_17, false, "dealer stands on soft 17")
+        assert_eq(d.double_allowed, true, "doubling is on")
+        assert_eq(d.blackjack_num, 3, "3:2 numerator")
+        assert_eq(d.blackjack_den, 2, "3:2 denominator")
+    })
+
+    suite_test(s, "rules() applies overrides and keeps the rest", || {
+        let rl = rules({"decks": 1, "hit_soft_17": true})
+        assert_eq(rl.decks, 1, "overridden")
+        assert_eq(rl.hit_soft_17, true, "overridden")
+        assert_eq(rl.double_allowed, true, "default kept")
+        assert_eq(rules({}), default_rules(), "no overrides is the default table")
+    })
+
+    suite_test(s, "a new state is empty until it deals", || {
+        let state = new_state(3, 500, rules({}))
+        assert_eq(state.bankroll, 500, "bankroll")
+        assert_eq(len(state.shoe), 0, "no shoe yet")
+        assert_eq(state.pos, 0, "no draws yet")
+        let round = new_round(state, 10)
+        assert_eq(len(round.player), 2, "two cards for the player")
+        assert_eq(len(round.dealer), 2, "two for the dealer")
+        assert_eq(len(state.shoe), state.rules.decks * 52, "the shoe was built on the first deal")
+        assert_eq(state.pos, 4, "four cards dealt")
+        assert_eq(round.bet, 10, "the bet is kept")
+        assert_true(round.phase == "player" or round.phase == "settled", "a live round or a natural")
+    })
+}
+
+fn register_actions(s) {
+    suite_test(s, "a fresh round offers hit, stand and double", || {
+        let state = new_state(11, 1000, rules({}))
+        let round = new_round(state, 10)
+        let i = 0
+        // Skip past the rare naturals so this test always sees a live hand.
+        while round.phase != "player" and i < 20 {
+            round = new_round(state, 10)
+            i = i + 1
+        }
+        assert_eq(actions(round), ["hit", "stand", "double"], "the opening move")
+    })
+
+    suite_test(s, "double is only offered on the first two cards", || {
+        let state = new_state(11, 1000, rules({}))
+        let round = new_round(state, 10)
+        let i = 0
+        while round.phase != "player" and i < 20 {
+            round = new_round(state, 10)
+            i = i + 1
+        }
+        apply(round, "hit")
+        if round.phase == "player" {
+            assert_eq(actions(round), ["hit", "stand"], "no double after a hit")
+        }
+    })
+
+    suite_test(s, "double is not offered when the bankroll cannot cover it", || {
+        let round = opening([card("K", "S"), card("5", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rules({}))
+        round.state.bankroll = 10
+        assert_eq(actions(round), ["hit", "stand"], "no room for a second bet")
+        round.state.bankroll = 20
+        assert_eq(actions(round), ["hit", "stand", "double"], "exactly enough for a second bet")
+        let rl = rules({"double_allowed": false})
+        let modest = opening([card("K", "S"), card("5", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)
+        assert_eq(actions(modest), ["hit", "stand"], "the rule can forbid doubling")
+        assert_eq(apply(modest, "double").ok, false, "and the move is refused")
+    })
+
+    suite_test(s, "illegal actions come back as errors, not throws", || {
+        let rl = rules({})
+        let early = settle(opening([card("10", "S"), card("7", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl))
+        assert_eq(early.ok, false, "settling before the player decides")
+        assert_contains(early.error, "decision", "says why")
+
+        let late = opening([card("10", "S"), card("7", "H"), card("2", "D")], [card("9", "D"), card("2", "C")], 10, 1000, rl)
+        let double_late = apply(late, "double")
+        assert_eq(double_late.ok, false, "doubling after a hit")
+        assert_contains(double_late.error, "not available", "says what is wrong")
+        assert_eq(double_late.round.phase, "player", "the round is handed back")
+
+        let stood = apply(opening([card("10", "S"), card("7", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl), "stand")
+        assert_eq(stood.phase, "dealer", "standing ends the player's turn")
+        let again = apply(stood, "hit")
+        assert_eq(again.ok, false, "hitting after standing")
+        let dealer = dealer_play(opening([card("10", "S"), card("7", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl))
+        assert_eq(dealer.ok, false, "the dealer waits for the player")
+    })
+
+    suite_test(s, "bets outside the bankroll are refused", || {
+        let state = new_state(11, 100, rules({}))
+        let too_big = new_round(state, 101)
+        assert_eq(too_big.ok, false, "over the bankroll")
+        assert_contains(too_big.error, "bankroll", "says why")
+        let zero = new_round(state, 0)
+        assert_eq(zero.ok, false, "zero bet")
+        let negative = new_round(state, 0 - 5)
+        assert_eq(negative.ok, false, "negative bet")
+        assert_eq(actions(too_big), [], "an error has no moves")
+        assert_eq(actions(build_round(state, 10)), ["hit", "stand", "double"], "an exact bet is fine")
+    })
+}
+
+// A live round for a state, skipping naturals.
+fn build_round(state, bet) {
+    let round = new_round(state, bet)
+    let i = 0
+    while round.phase != "player" and i < 20 {
+        round = new_round(state, bet)
+        i = i + 1
+    }
+    return round
+}
+
+fn register_settle(s) {
+    suite_test(s, "blackjack pays 3:2", || {
+        let rl = rules({})
+        let done = settle(staged([card("A", "S"), card("K", "H")], [card("9", "S"), card("7", "H")], 10, 1000, rl))
+        assert_eq(done.outcome, "blackjack", "outcome")
+        assert_eq(done.payout, 15, "3:2 on ten")
+        assert_eq(done.state.bankroll, 1015, "bankroll")
+        let big = settle(staged([card("A", "S"), card("Q", "H")], [card("9", "S"), card("7", "H")], 100, 1000, rl))
+        assert_eq(big.payout, 150, "3:2 on a hundred")
+    })
+
+    suite_test(s, "a three-card 21 pays even money", || {
+        let done = settle(staged([card("A", "S"), card("6", "C"), card("4", "H")], [card("9", "S"), card("7", "H")], 10, 1000, rules({})))
+        assert_eq(done.outcome, "win", "a 21 that is not a natural")
+        assert_eq(done.payout, 10, "even money")
+    })
+
+    suite_test(s, "both naturals push", || {
+        let done = settle(staged([card("A", "S"), card("K", "H")], [card("A", "D"), card("Q", "C")], 10, 1000, rules({})))
+        assert_eq(done.outcome, "push", "two blackjacks")
+        assert_eq(done.payout, 0, "nothing moves")
+        assert_eq(done.state.bankroll, 1000, "bankroll")
+    })
+
+    suite_test(s, "a dealer natural beats everything but a natural", || {
+        let done = settle(staged([card("10", "S"), card("K", "H")], [card("A", "D"), card("Q", "C")], 10, 1000, rules({})))
+        assert_eq(done.outcome, "lose", "20 loses to a dealer blackjack")
+        assert_eq(done.payout, 0 - 10, "the stake")
+    })
+
+    suite_test(s, "the dealer busts and the player collects", || {
+        let done = settle(staged([card("10", "S"), card("8", "H")], [card("6", "D"), card("10", "C"), card("9", "S")], 10, 1000, rules({})))
+        assert_eq(done.outcome, "win", "dealer 25")
+        assert_eq(done.payout, 10, "paid")
+    })
+
+    suite_test(s, "totals decide a normal hand", || {
+        assert_eq(settle(staged([card("K", "S"), card("9", "H")], [card("9", "D"), card("8", "C")], 10, 1000, rules({}))).outcome, "win", "19 beats 17")
+        assert_eq(settle(staged([card("9", "S"), card("9", "H")], [card("9", "D"), card("9", "C")], 10, 1000, rules({}))).outcome, "push", "18 against 18")
+        assert_eq(settle(staged([card("K", "S"), card("Q", "H"), card("5", "D")], [card("9", "D"), card("9", "C")], 10, 1000, rules({}))).outcome, "lose", "a bust loses")
+    })
+
+    suite_test(s, "a doubled hand risks twice the bet", || {
+        let won = staged([card("K", "S"), card("9", "H")], [card("9", "D"), card("8", "C")], 20, 1000, rules({}))
+        won.doubled = true
+        let win = settle(won)
+        assert_eq(win.payout, 20, "double wins the doubled stake")
+        assert_eq(win.state.bankroll, 1020, "bankroll after a double win")
+        let lost = staged([card("K", "S"), card("8", "H")], [card("9", "D"), club_ten()], 20, 1000, rules({}))
+        lost.doubled = true
+        let loss = settle(lost)
+        assert_eq(loss.payout, 0 - 20, "double loses the doubled stake")
+        assert_eq(loss.state.bankroll, 980, "bankroll after a double loss")
+    })
+
+    suite_test(s, "settle is idempotent", || {
+        let round = staged([card("K", "S"), card("9", "H")], [card("9", "D"), card("8", "C")], 10, 1000, rules({}))
+        let once = settle(round)
+        let twice = settle(once)
+        assert_eq(twice.state.bankroll, 1010, "paid once")
+        assert_eq(twice.payout, 10, "same payout")
+    })
+
+    suite_test(s, "the dealer plays to 17, or hits soft 17 under H17", || {
+        let s17 = rules({"hit_soft_17": false})
+        let stood = settle(staged([card("10", "S"), card("9", "H")], [card("A", "D"), card("6", "C")], 10, 1000, s17))
+        assert_eq(len(stood.dealer), 2, "S17 stands on soft 17")
+        let h17 = rules({"hit_soft_17": true})
+        let hit = settle(staged([card("10", "S"), card("9", "H")], [card("A", "D"), card("6", "C")], 10, 1000, h17))
+        assert_true(len(hit.dealer) > 2, "H17 draws on soft 17")
+    })
+
+    suite_test(s, "a busted player never sees the dealer draw", || {
+        let done = settle(staged([card("K", "S"), card("Q", "H"), card("5", "D")], [card("6", "D"), card("5", "C")], 10, 1000, rules({})))
+        assert_eq(done.outcome, "lose", "bust")
+        assert_eq(len(done.dealer), 2, "dealer stays on 11")
+        assert_eq(done.dealer_revealed, true, "but the hole card is shown")
+    })
+}
+
+fn register_view(s) {
+    suite_test(s, "the view hides the hole card until the dealer plays", || {
+        let round = opening([card("10", "S"), card("9", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rules({}))
+        let before = view(round)
+        assert_eq(before.dealer.hidden, true, "hidden")
+        assert_eq(len(before.dealer.cards), 1, "only the up card")
+        assert_eq(before.dealer.total, null, "no total while hidden")
+        assert_eq(before.player.total, hand_value(round.player).total, "the player total is public")
+        assert_eq(before.dealer.visible_total, card_value(round.dealer[0]), "the up card counts")
+        assert_eq(before.bankroll, 1000, "bankroll")
+        assert_eq(before.bet, 10, "bet")
+        assert_eq(before.actions, ["hit", "stand", "double"], "what the player may do")
+        let after = view(dealer_play(apply(round, "stand")))
+        assert_eq(after.dealer.hidden, false, "revealed")
+        assert_eq(len(after.dealer.cards), len(round.dealer), "all dealer cards")
+        assert_eq(after.dealer.total, hand_value(round.dealer).total, "dealer total")
+        assert_eq(after.actions, [], "no moves left")
+    })
+
+    suite_test(s, "the view is a plain map", || {
+        let snapshot = view(opening([card("10", "S"), card("9", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rules({})))
+        assert_eq(snapshot.ok, true, "ok")
+        assert_eq(collections.keys(snapshot), ["ok", "phase", "bet", "doubled", "bankroll", "player", "dealer", "actions", "outcome", "payout", "message", "rules"], "top-level keys")
+        assert_eq(collections.keys(snapshot.player), ["cards", "total", "soft", "blackjack", "bust"], "player keys")
+        assert_eq(collections.keys(snapshot.dealer), ["cards", "hidden", "visible_total", "total", "soft", "blackjack"], "dealer keys")
+        assert_eq(collections.keys(snapshot.player.cards[0]), ["rank", "suit", "text", "unicode"], "card keys")
+        assert_eq(snapshot.rules.blackjack_pays, "3:2", "rules for the UI")
+        let settled = view(settle(apply(opening([card("10", "S"), card("9", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rules({})), "stand")))
+        assert_eq(settled.phase, "settled", "settled rounds carry the outcome")
+        assert_true(settled.outcome != "", "an outcome is set")
+    })
+
+    suite_test(s, "an error map has no table to draw", || {
+        let state = new_state(11, 100, rules({}))
+        let bad = view(new_round(state, 500))
+        assert_eq(bad.ok, false, "no round")
+        assert_contains(bad.message, "bankroll", "the error text")
+    })
+}
+
+fn register_play(s) {
+    suite_test(s, "self-play matches the Python reference exactly", || {
+        let expected = ref.selfplay_case()
+        let summary = self_play(new_state(expected.seed, expected.bankroll, rules({})), expected.rounds, expected.bet)
+        assert_eq(summary, expected.summary, "2000 rounds of basic strategy")
+    })
+
+    suite_test(s, "self-play is deterministic", || {
+        let a = self_play(new_state(3, 5000, rules({})), 120, 10)
+        let b = self_play(new_state(3, 5000, rules({})), 120, 10)
+        assert_eq(a, b, "same seed, same table")
+        let c = self_play(new_state(4, 5000, rules({})), 120, 10)
+        assert_true(conv.to_str(a) != conv.to_str(c), "a different seed deals a different session")
+        assert_eq(a.wins + a.losses + a.pushes, a.rounds, "every round is counted once")
+        assert_eq(a.net, a.bankroll - a.start, "the net is the bankroll change")
+    })
+
+    suite_test(s, "basic strategy follows the totals it is given", || {
+        let rl = rules({})
+        assert_eq(basic_strategy(opening([card("K", "S"), card("7", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)), "stand", "hard 17 stands")
+        assert_eq(basic_strategy(opening([card("K", "S"), card("6", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)), "hit", "hard 16 hits against a nine")
+        assert_eq(basic_strategy(opening([card("K", "S"), card("6", "H")], [card("4", "D"), card("2", "C")], 10, 1000, rl)), "stand", "hard 16 stands against a four")
+        assert_eq(basic_strategy(opening([card("K", "S"), card("5", "H")], [card("5", "D"), card("2", "C")], 10, 1000, rl)), "stand", "hard 15 stands against a five")
+        assert_eq(basic_strategy(opening([card("A", "S"), card("4", "H")], [card("5", "D"), card("2", "C")], 10, 1000, rl)), "double", "soft 15 doubles against a five")
+        assert_eq(basic_strategy(opening([card("A", "S"), card("7", "H")], [card("3", "D"), card("2", "C")], 10, 1000, rl)), "double", "soft 18 doubles against a three")
+        assert_eq(basic_strategy(opening([card("A", "S"), card("7", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)), "hit", "soft 18 hits against a nine")
+        assert_eq(basic_strategy(opening([card("A", "S"), card("8", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)), "stand", "soft 19 stands")
+        assert_eq(basic_strategy(staged([card("K", "S"), card("A", "H")], [card("9", "D"), card("2", "C")], 10, 1000, rl)), "", "not the player's turn")
+    })
+}
+
+fn main() {
+    let s = suite_new("src/blackjack.crush", "tests/test_blackjack.crush")
+    register_cards(s)
+    register_shoe(s)
+    register_rules(s)
+    register_actions(s)
+    register_settle(s)
+    register_view(s)
+    register_play(s)
+    suite_run(s, "text", "")
+}

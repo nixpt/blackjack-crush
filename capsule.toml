@@ -1,0 +1,11 @@
+[capsule]
+name        = "blackjack"
+version     = "0.1.0"
+description = "Pure-Crush Blackjack engine (zero capabilities): cards, a seeded shoe, rules, a round state machine with basic strategy, and a renderer-agnostic view()."
+entry       = "src/blackjack.crush"
+language    = "crush"
+category    = "library"
+
+[capabilities]
+required = []
+optional = []

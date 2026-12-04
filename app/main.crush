@@ -1,0 +1,339 @@
+// blackjack-app — a terminal Blackjack table on top of the blackjack library.
+//
+//   blackjack-app                     play a hand at a time
+//   blackjack-app --seed 7            reproducible shoes
+//   blackjack-app --auto 200          basic-strategy self-play, then a summary
+//   blackjack-app --decks 1 --h17     a single-deck H17 table
+//
+// Everything is dealt by the library from one seeded shoe, so a session is
+// reproducible from its --seed (and playable from the same seed in another
+// front end that consumes view()).
+import blackjack { card_text, rules, new_state, new_round, view, actions, apply, settle, self_play, basic_strategy }
+
+// --- arguments -------------------------------------------------------------
+
+fn usage() {
+    return "usage: blackjack-app [--seed N] [--bankroll N] [--bet N] [--decks N] [--h17] [--auto ROUNDS]\n\n  --seed N        shoe seed (default 42)\n  --bankroll N    starting bankroll (default 500)\n  --bet N         default bet (default 10)\n  --decks N       decks in the shoe (default 6)\n  --h17           dealer hits soft 17 (default: stands)\n  --auto ROUNDS   play ROUNDS with basic strategy and print a summary\n  -h, --help      this text"
+}
+
+fn default_options() {
+    return {"seed": 42, "bankroll": 500, "bet": 10, "decks": 6, "h17": false, "auto": 0, "help": false}
+}
+
+fn parse_args(argv) {
+    let opts = default_options()
+    let i = 0
+    try {
+        while i < len(argv) {
+            let arg = argv[i]
+            if arg == "--help" or arg == "-h" {
+                opts.help = true
+            } else if arg == "--h17" {
+                opts.h17 = true
+            } else if arg == "--seed" {
+                opts.seed = conv.to_int(argv[i + 1])
+                i = i + 1
+            } else if arg == "--bankroll" {
+                opts.bankroll = conv.to_int(argv[i + 1])
+                i = i + 1
+            } else if arg == "--bet" {
+                opts.bet = conv.to_int(argv[i + 1])
+                i = i + 1
+            } else if arg == "--decks" {
+                opts.decks = conv.to_int(argv[i + 1])
+                i = i + 1
+            } else if arg == "--auto" {
+                opts.auto = conv.to_int(argv[i + 1])
+                i = i + 1
+            } else {
+                return {"ok": false, "error": "unknown argument: " + arg, "opts": opts}
+            }
+            i = i + 1
+        }
+    } catch e {
+        return {"ok": false, "error": conv.to_str(e), "opts": opts}
+    }
+    // conv.to_int() answers null for text that is not a number, so a bad value
+    // must be caught here rather than at the first sum.
+    if conv.type_of(opts.seed) != "int" or conv.type_of(opts.bankroll) != "int" or conv.type_of(opts.bet) != "int" or conv.type_of(opts.decks) != "int" or conv.type_of(opts.auto) != "int" {
+        return {"ok": false, "error": "every option takes a whole number", "opts": opts}
+    }
+    if opts.bankroll < 1 {
+        return {"ok": false, "error": "--bankroll must be at least 1", "opts": opts}
+    }
+    if opts.bet < 1 {
+        return {"ok": false, "error": "--bet must be at least 1", "opts": opts}
+    }
+    if opts.decks < 1 {
+        return {"ok": false, "error": "--decks must be at least 1", "opts": opts}
+    }
+    return {"ok": true, "error": "", "opts": opts}
+}
+
+fn table_rules(opts) {
+    return rules({"decks": opts.decks, "hit_soft_17": opts.h17})
+}
+
+fn new_table(opts) {
+    return new_state(opts.seed, opts.bankroll, table_rules(opts))
+}
+
+// --- rendering -------------------------------------------------------------
+
+fn card_list(cards) {
+    let out = ""
+    for i in 0..len(cards) {
+        if i > 0 {
+            out = out + "  "
+        }
+        out = out + card_text(cards[i])
+    }
+    return out
+}
+
+fn total_text(total, soft) {
+    if conv.type_of(total) != "int" {
+        return ""
+    }
+    let out = conv.to_str(total)
+    if soft {
+        out = "soft " + out
+    }
+    return out
+}
+
+fn render(snapshot) {
+    io.print("")
+    io.print("  +----------------------------------------")
+    io.print("  | bankroll " + conv.to_str(snapshot.bankroll) + "    bet " + conv.to_str(snapshot.bet))
+    io.print("  |")
+    let dealer_line = "  | dealer   " + card_list(snapshot.dealer.cards)
+    if snapshot.dealer.hidden {
+        dealer_line = dealer_line + "  [hidden]  " + total_text(snapshot.dealer.visible_total, false)
+    } else {
+        dealer_line = dealer_line + "  = " + total_text(snapshot.dealer.total, snapshot.dealer.soft)
+    }
+    io.print(dealer_line)
+    io.print("  |")
+    let player_line = "  | player   " + card_list(snapshot.player.cards) + "  = " + total_text(snapshot.player.total, snapshot.player.soft)
+    if snapshot.doubled {
+        player_line = player_line + "  (doubled)"
+    }
+    io.print(player_line)
+    if snapshot.outcome != "" {
+        io.print("  |")
+        io.print("  | " + snapshot.outcome + ": " + snapshot.message)
+        let change = "  | bankroll " + conv.to_str(snapshot.bankroll) + " ("
+        if snapshot.payout > 0 {
+            change = change + "+"
+        }
+        change = change + conv.to_str(snapshot.payout) + ")"
+        io.print(change)
+    }
+    io.print("  +----------------------------------------")
+}
+
+fn action_prompt(legal) {
+    let out = "  "
+    for i in 0..len(legal) {
+        if i > 0 {
+            out = out + "  "
+        }
+        out = out + "[" + legal[i] + "]"
+    }
+    return out
+}
+
+// --- interactive play ------------------------------------------------------
+
+// conv.to_int() answers null for text that is not an integer, so the check is
+// on the type of the answer rather than on an exception.
+fn number(text) {
+    let value = null
+    try {
+        value = conv.to_int(str.trim(text))
+    } catch e {
+        value = null
+    }
+    let ok = conv.type_of(value) == "int"
+    if not ok {
+        value = 0
+    }
+    return {"ok": ok, "value": value}
+}
+
+// The bet for the next round: the default when the line is empty, 0 to leave.
+fn ask_bet(default_bet, bankroll) {
+    let fallback = default_bet
+    if fallback > bankroll {
+        fallback = bankroll
+    }
+    io.print("")
+    io.print("  bet " + conv.to_str(fallback) + " [enter], a number, or 0 to leave")
+    io.print("  > ")
+    let line = str.to_lower(str.trim(io.read()))
+    if line == "" {
+        return fallback
+    }
+    if line == "q" or line == "quit" or line == "0" {
+        return 0
+    }
+    let parsed = number(line)
+    if not parsed.ok {
+        return fallback
+    }
+    if parsed.value <= 0 {
+        return 0
+    }
+    if parsed.value > bankroll {
+        return bankroll
+    }
+    return parsed.value
+}
+
+fn ask_action(legal) {
+    let answered = false
+    let picked = "stand"
+    while not answered {
+        io.print(action_prompt(legal))
+        io.print("  > ")
+        let line = str.to_lower(str.trim(io.read()))
+        if line == "" {
+            // End of input (or a bare enter) stands.
+            answered = true
+        } else if line == "h" or line == "hit" {
+            if collections.includes(legal, "hit") == 1 {
+                picked = "hit"
+                answered = true
+            }
+        } else if line == "s" or line == "stand" {
+            if collections.includes(legal, "stand") == 1 {
+                picked = "stand"
+                answered = true
+            }
+        } else if line == "d" or line == "double" {
+            if collections.includes(legal, "double") == 1 {
+                picked = "double"
+                answered = true
+            }
+        }
+        if not answered {
+            io.print("  not available; try " + action_prompt(legal))
+        }
+    }
+    return picked
+}
+
+// Ask for the player's moves until the hand is over. Returns the round; it is
+// always in the dealer phase or settled.
+fn play_hand(round) {
+    let live = true
+    while live {
+        render(view(round))
+        let legal = actions(round)
+        if len(legal) == 0 {
+            live = false
+        } else {
+            let choice = ask_action(legal)
+            let stepped = apply(round, choice)
+            if not stepped.ok {
+                io.print("  " + stepped.error)
+            }
+            if round.phase != "player" {
+                live = false
+            }
+        }
+    }
+    return round
+}
+
+fn interactive(state, default_bet) {
+    let bet = default_bet
+    let round_number = 1
+    let playing = true
+    while playing {
+        if state.bankroll < 1 {
+            io.print("")
+            io.print("  out of money after " + conv.to_str(round_number - 1) + " rounds")
+            playing = false
+        } else {
+            let wager = ask_bet(bet, state.bankroll)
+            if wager == 0 {
+                io.print("")
+                io.print("  left the table with " + conv.to_str(state.bankroll) + " after " + conv.to_str(round_number - 1) + " rounds")
+                playing = false
+            } else {
+                bet = wager
+                io.print("")
+                io.print("  round " + conv.to_str(round_number))
+                let round = new_round(state, wager)
+                if not round.ok {
+                    io.print("  " + round.error)
+                    playing = false
+                } else {
+                    let finished = finish_hand(play_hand(round))
+                    if not finished.ok {
+                        io.print("  " + finished.error)
+                        playing = false
+                    }
+                    round_number = round_number + 1
+                }
+            }
+        }
+    }
+}
+
+fn finish_hand(round) {
+    let settled = settle(round)
+    if settled.ok {
+        render(view(settled))
+    }
+    return settled
+}
+
+// --- self-play -------------------------------------------------------------
+
+fn auto_play(state, rounds, bet) {
+    let summary = self_play(state, rounds, bet)
+    io.print("")
+    io.print("  basic-strategy self-play")
+    io.print("  rounds " + conv.to_str(summary.rounds) + "   wins " + conv.to_str(summary.wins) + "   losses " + conv.to_str(summary.losses) + "   pushes " + conv.to_str(summary.pushes) + "   blackjacks " + conv.to_str(summary.blackjacks))
+    let netsign = ""
+    if summary.net > 0 {
+        netsign = "+"
+    }
+    io.print("  bankroll " + conv.to_str(summary.start) + " -> " + conv.to_str(summary.bankroll) + "   net " + netsign + conv.to_str(summary.net))
+    return summary
+}
+
+// --- main ------------------------------------------------------------------
+
+fn main() {
+    let parsed = parse_args(sys.args())
+    if not parsed.ok {
+        io.print("blackjack-app: " + parsed.error)
+        io.print(usage())
+        sys.exit(2)
+    }
+    let opts = parsed.opts
+    if opts.help {
+        io.print(usage())
+        return
+    }
+    io.print("")
+    io.print("  B L A C K J A C K")
+    io.print("  " + conv.to_str(opts.decks) + " deck(s), dealer " + h17_text(opts.h17) + ", blackjack pays 3:2, double on any two cards")
+    let state = new_table(opts)
+    if opts.auto > 0 {
+        auto_play(state, opts.auto, opts.bet)
+    } else {
+        interactive(state, opts.bet)
+    }
+}
+
+fn h17_text(h17) {
+    if h17 {
+        return "hits soft 17"
+    }
+    return "stands on soft 17"
+}

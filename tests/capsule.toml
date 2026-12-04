@@ -1,0 +1,19 @@
+[capsule]
+name        = "blackjack-tests"
+version     = "0.1.0"
+description = "Test package for blackjack-crush: the engine suite plus the Python parity table."
+entry       = "test_blackjack.crush"
+language    = "crush"
+category    = "dev-tool"
+
+[capabilities]
+required = []
+
+[[dependencies]]
+name = "blackjack"
+path = ".."
+
+[[dependencies]]
+name = "crush_test"
+git  = "https://github.com/nixpt/crush-test"
+tag  = "v0.1.1"
